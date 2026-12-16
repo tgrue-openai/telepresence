@@ -14,6 +14,7 @@ import (
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	utilcache "k8s.io/apimachinery/pkg/util/cache"
 	"k8s.io/apiserver/pkg/authentication/authenticator"
 	"k8s.io/apiserver/pkg/authentication/token/cache"
 	"k8s.io/apiserver/pkg/authentication/user"
@@ -24,6 +25,9 @@ import (
 
 // ErrInvalidToken is returned by Authenticate when the Kubernetes API server rejects the bearer token.
 var ErrInvalidToken = errors.New("invalid bearer token")
+
+// errReviewIncomplete marks an unauthenticated TokenReview with a status error.
+var errReviewIncomplete = errors.New("token review incomplete")
 
 // errTooManyReviews is returned when review admission rejects a TokenReview.
 // The token cache does not store errors, so the next call reviews afresh.
@@ -120,8 +124,8 @@ func WithInternalReviewAdmission(limits InternalReviewLimits) Option {
 func NewAuthenticator(ci kubernetes.Interface, opts ...Option) *Authenticator {
 	reviewer := &tokenReviewer{client: ci}
 	a := &Authenticator{
-		token:         cache.New(reviewer, false, successCacheTTL, failureCacheTTL),
-		managerToken:  cache.New(authenticator.TokenFunc(reviewer.authenticateManager), false, successCacheTTL, failureCacheTTL),
+		token:         newTokenCache(reviewer),
+		managerToken:  newTokenCache(authenticator.TokenFunc(reviewer.authenticateManager)),
 		reviewer:      reviewer,
 		metrics:       unregisteredMetrics(),
 		reviewMetrics: newTokenReviewMetrics(),
@@ -134,6 +138,30 @@ func NewAuthenticator(ci kubernetes.Interface, opts ...Option) *Authenticator {
 	reviewer.metrics = a.metrics
 	reviewer.reviewMetrics = a.reviewMetrics
 	return a
+}
+
+// Keep the old retry interval when Kubernetes could not check a token. The
+// outer cache coalesces callers and skips errors. Only a complete rejection
+// should use its longer failure TTL.
+func newTokenCache(review authenticator.Token) authenticator.Token {
+	type retryKey struct {
+		token     [sha256.Size]byte
+		audiences string
+	}
+	retries := utilcache.NewLRUExpireCache(4096)
+	check := authenticator.TokenFunc(func(ctx context.Context, token string) (*authenticator.Response, bool, error) {
+		auds, _ := authenticator.AudiencesFrom(ctx)
+		key := retryKey{sha256.Sum256([]byte(token)), fmt.Sprintf("%q", []string(auds))}
+		if _, found := retries.Get(key); found {
+			return nil, false, errReviewIncomplete
+		}
+		resp, ok, err := review.AuthenticateToken(ctx, token)
+		if errors.Is(err, errReviewIncomplete) {
+			retries.Add(key, struct{}{}, 10*time.Second)
+		}
+		return resp, ok, err
+	})
+	return cache.New(check, false, successCacheTTL, failureCacheTTL)
 }
 
 // Authenticate validates a bearer token and returns the caller's Principal. A token
@@ -160,7 +188,7 @@ func (a *Authenticator) AuthenticateManagerKubernetes(ctx context.Context, token
 
 func (a *Authenticator) authenticateReviewed(ctx context.Context, token string, tokenCache authenticator.Token) (*Principal, error) {
 	resp, ok, err := a.reviewCounted(ctx, token, tokenCache)
-	if err != nil {
+	if err != nil && !errors.Is(err, errReviewIncomplete) {
 		return nil, fmt.Errorf("token review: %w", err)
 	}
 	if !ok {
@@ -294,12 +322,17 @@ func (t *tokenReviewer) authenticate(ctx context.Context, token string, managerO
 		defer func() { <-slots }()
 	}
 	resp, ok, err := t.review(ctx, token, []string{agentconfig.ManagerTokenAudience}, "manager", limiter, slots, waiters != nil)
-	if managerOnly || err != nil || ok {
+	if managerOnly || ok || (err != nil && !errors.Is(err, errReviewIncomplete)) {
 		return resp, ok, err
 	}
 	// API-audience client credentials share one cached decision with the manager-audience attempt.
 	auds, _ := authenticator.AudiencesFrom(ctx)
-	return t.review(ctx, token, auds, "api", limiter, slots, waiters != nil)
+	fallback, accepted, fallbackErr := t.review(ctx, token, auds, "api", limiter, slots, waiters != nil)
+	// An API-audience rejection cannot resolve an inconclusive manager check.
+	if !accepted && fallbackErr == nil {
+		return nil, false, err
+	}
+	return fallback, accepted, fallbackErr
 }
 
 func (t *tokenReviewer) review(
@@ -347,6 +380,8 @@ func (t *tokenReviewer) review(
 		outcome = "rejected"
 		if result.Status.Authenticated {
 			outcome = "authenticated"
+		} else if result.Status.Error != "" {
+			outcome = "inconclusive"
 		}
 	}
 	t.reviewMetrics.observe(audienceLabel, outcome, time.Since(start))
@@ -360,6 +395,9 @@ func (t *tokenReviewer) review(
 		// for the API server's own audience.
 		if t.known != nil && audienceLabel == "api" {
 			t.known.remove(hash)
+		}
+		if status.Error != "" {
+			return nil, false, errReviewIncomplete
 		}
 		return nil, false, nil
 	}

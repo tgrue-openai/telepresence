@@ -204,3 +204,57 @@ func TestAuthenticateFallbackTransportFailureDoesNotAuthenticate(t *testing.T) {
 	assert.False(t, errors.Is(err, ErrInvalidToken))
 	assert.Equal(t, int32(2), calls.Load())
 }
+
+func TestAuthenticateInconclusiveReviewKeepsShortTTL(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		managerOnly    bool
+		errorOnManager bool
+	}{
+		{name: "fallback"},
+		{name: "first audience", errorOnManager: true},
+		{name: "manager only", managerOnly: true, errorOnManager: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var recovered atomic.Bool
+				var calls atomic.Int32
+				ci := fake.NewClientset()
+				k8sapi.InstallFakeTokenReviews(ci, func(_ string, audiences []string) *authnv1.TokenReviewStatus {
+					calls.Add(1)
+					if recovered.Load() {
+						status := cacheTestStatus()
+						status.Audiences = []string{agentconfig.ManagerTokenAudience}
+						return status
+					}
+					if (len(audiences) > 0) == tc.errorOnManager {
+						return &authnv1.TokenReviewStatus{Error: "could not check token"}
+					}
+					return &authnv1.TokenReviewStatus{}
+				})
+				a := NewAuthenticator(ci)
+				authenticate := a.Authenticate
+				wantCalls := int32(2)
+				if tc.managerOnly {
+					authenticate = a.AuthenticateManagerKubernetes
+					wantCalls = 1
+				}
+				ctx := context.Background()
+				_, err := authenticate(ctx, "token")
+				require.ErrorIs(t, err, ErrInvalidToken)
+				require.Equal(t, wantCalls, calls.Load())
+
+				recovered.Store(true)
+				time.Sleep(9 * time.Second)
+				_, err = authenticate(ctx, "token")
+				require.ErrorIs(t, err, ErrInvalidToken)
+				require.Equal(t, wantCalls, calls.Load())
+
+				time.Sleep(2 * time.Second)
+				_, err = authenticate(ctx, "token")
+				require.NoError(t, err)
+				require.Equal(t, wantCalls+1, calls.Load())
+			})
+		})
+	}
+}
