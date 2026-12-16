@@ -34,7 +34,7 @@ const (
 	podUIDExtraKey  = "authentication.kubernetes.io/pod-uid"
 
 	successCacheTTL = 2 * time.Minute
-	failureCacheTTL = 10 * time.Second
+	failureCacheTTL = 2 * time.Minute
 
 	// knownTokenTTL is how long an accepted token stays in the known set
 	// after its last successful review.

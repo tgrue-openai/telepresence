@@ -14,9 +14,12 @@ import (
 // closest to expiry.
 const sarCacheCapacity = 4096
 
+// Keep denials short so newly granted permissions take effect promptly.
+const sarDenialCacheTTL = 10 * time.Second
+
 // sarCache memoizes SubjectAccessReview verdicts per principal and attribute
 // set: an allowed verdict for successCacheTTL, a denied one for
-// failureCacheTTL. Review errors are never stored.
+// sarDenialCacheTTL. Review errors are never stored.
 type sarCache struct {
 	mu      sync.Mutex
 	entries map[string]sarEntry
@@ -46,7 +49,7 @@ func (c *sarCache) get(key string) (allowed, ok bool) {
 }
 
 func (c *sarCache) put(key string, allowed bool) {
-	ttl := failureCacheTTL
+	ttl := sarDenialCacheTTL
 	if allowed {
 		ttl = successCacheTTL
 	}

@@ -45,12 +45,12 @@ func TestAuthenticateCachesCombinedAudienceDecision(t *testing.T) {
 		require.Equal(t, int32(2), calls.Load())
 
 		revoked.Store(true)
-		time.Sleep(failureCacheTTL + time.Second)
+		time.Sleep(successCacheTTL - time.Second)
 		_, err = a.Authenticate(context.Background(), "api-token")
 		require.NoError(t, err)
-		assert.Equal(t, int32(2), calls.Load(), "the final successful decision outlives an audience rejection")
+		assert.Equal(t, int32(2), calls.Load(), "the successful fallback stays cached for the success TTL")
 
-		time.Sleep(successCacheTTL)
+		time.Sleep(2 * time.Second)
 		_, err = a.Authenticate(context.Background(), "api-token")
 		require.ErrorIs(t, err, ErrInvalidToken)
 		assert.Equal(t, int32(4), calls.Load(), "an expired success must be verified again")
@@ -91,6 +91,9 @@ func TestAuthenticateFailureCacheExpires(t *testing.T) {
 				require.Equal(t, wantCalls, calls.Load())
 
 				recovered.Store(true)
+				if !transportFailure {
+					time.Sleep(2*time.Minute - time.Second)
+				}
 				_, err = a.Authenticate(context.Background(), "token")
 				if transportFailure {
 					require.NoError(t, err)
@@ -100,7 +103,7 @@ func TestAuthenticateFailureCacheExpires(t *testing.T) {
 				require.ErrorIs(t, err, wantErr)
 				require.Equal(t, wantCalls, calls.Load())
 
-				time.Sleep(failureCacheTTL + time.Second)
+				time.Sleep(2 * time.Second)
 				_, err = a.Authenticate(context.Background(), "token")
 				require.NoError(t, err)
 				assert.Equal(t, wantCalls+1, calls.Load())
