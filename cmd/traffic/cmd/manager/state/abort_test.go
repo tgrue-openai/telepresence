@@ -73,3 +73,32 @@ func TestAbortInterceptChildReuse(t *testing.T) {
 	_, ok = st.GetIntercept(id)
 	require.False(t, ok)
 }
+
+// A cluster cannot pause restored parent cleanup across a child's name reuse.
+func TestRestoredChildGeneration(t *testing.T) {
+	st := &State{backgroundCtx: t.Context(), intercepts: cache.NewMap[string, *Intercept](interceptEqual, time.Millisecond)}
+	parent := st.NewInterceptInfo("one:api", &rpc.CreateInterceptRequest{
+		Session:       &rpc.SessionInfo{SessionId: "one"},
+		InterceptSpec: &rpc.InterceptSpec{Name: "api", PodPorts: []string{"8080:9090", "8081:9091"}},
+	})
+	st.restoreChildIntercepts(parent, time.Now())
+	specs, err := childInterceptSpecs(parent.Spec)
+	require.NoError(t, err)
+	require.Len(t, specs, 2)
+	id := "one:" + specs[0].Name
+	child, ok := st.GetIntercept(id)
+	require.True(t, ok)
+	replacement := st.NewInterceptInfo(id, &rpc.CreateInterceptRequest{
+		Session: parent.ClientSession, InterceptSpec: child.Spec,
+	})
+	st.intercepts.Store(id, replacement)
+	// Replaying a restore must not claim the already occupied name.
+	st.restoreChildIntercepts(parent, time.Now())
+	parent.terminate(t.Context())
+	got, ok := st.GetIntercept(id)
+	require.True(t, ok)
+	require.Same(t, replacement, got)
+	require.NotEmpty(t, child.Generation)
+	_, ok = st.GetIntercept("one:" + specs[1].Name)
+	require.False(t, ok)
+}

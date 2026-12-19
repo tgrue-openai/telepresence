@@ -776,19 +776,19 @@ func (s *State) restoreChildIntercepts(parent *Intercept, now time.Time) {
 	sessionID := tunnel.SessionID(parent.ClientSession.GetSessionId())
 	for _, pmSpec := range childSpecs {
 		pmID := fmt.Sprintf("%s:%s", sessionID, pmSpec.Name)
-		s.intercepts.LoadOrCompute(pmID, func() *Intercept {
+		child, loaded := s.intercepts.LoadOrCompute(pmID, func() *Intercept {
 			return &Intercept{InterceptInfo: &rpc.InterceptInfo{
 				Id:            pmID,
+				Generation:    uuid.NewString(),
 				Spec:          pmSpec,
 				Disposition:   rpc.InterceptDispositionType_WAITING,
 				ClientSession: parent.ClientSession,
 				ModifiedAt:    timestamppb.New(now),
 			}}
 		})
-		parent.addFinalizer(func(_ context.Context, _ *rpc.InterceptInfo) error {
-			s.intercepts.Delete(pmID)
-			return nil
-		})
+		if !loaded {
+			parent.addFinalizer(s.childFinalizer(child))
+		}
 	}
 }
 
