@@ -156,6 +156,10 @@ type session struct {
 
 	ingestTracker *podAccessTracker
 
+	// Serialize watch processing with delayed receipt handling. Never hold
+	// this lock while waiting for a CreateIntercept RPC.
+	interceptSnapshotLock sync.Mutex
+
 	// currentInterceptsLock ensures that all accesses to currentAgentPods, currentIntercepts, currentMatchers,
 	// currentAPIServers, interceptWaiters, and ingressInfo are synchronized
 	//
@@ -182,7 +186,7 @@ type session struct {
 	interceptWaiters map[string]*awaitIntercept
 
 	// agentless holds the ids of established intercepts whose traffic-agent is gone, so the
-	// loss and the later re-attach are each logged once. Only the session-events loop touches it.
+	// loss and the later re-attach are each logged once. Guarded by interceptSnapshotLock.
 	agentless map[string]struct{}
 
 	isPodDaemon bool

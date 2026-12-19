@@ -96,7 +96,7 @@ func TestRestoredInterceptFromSnapshot(t *testing.T) {
 	s.interceptWaiters["mine"] = &awaitIntercept{id: "sess:mine", mountPoint: "/mnt", localPorts: []string{"9000"}}
 	mine := &manager.InterceptInfo{Id: "sess:mine", Spec: &manager.InterceptSpec{Name: "mine"}}
 	other := &manager.InterceptInfo{Id: "other:mine", Spec: &manager.InterceptSpec{Name: "mine"}}
-	s.setCurrentIntercepts([]*manager.InterceptInfo{other, mine})
+	s.setCurrentIntercepts(newPodAccessTracker(), []*manager.InterceptInfo{other, mine})
 	assert.Empty(t, s.currentIntercepts["other:mine"].ClientMountPoint)
 	assert.Equal(t, "/mnt", s.currentIntercepts["sess:mine"].ClientMountPoint)
 	assert.Equal(t, []string{"9000"}, s.currentIntercepts["sess:mine"].localPorts)

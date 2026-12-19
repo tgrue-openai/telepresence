@@ -14,6 +14,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	rpc "github.com/telepresenceio/telepresence/rpc/v2/connector"
+	"github.com/telepresenceio/telepresence/rpc/v2/daemon"
 	"github.com/telepresenceio/telepresence/rpc/v2/manager"
 	"github.com/telepresenceio/telepresence/v2/pkg/client"
 )
@@ -140,9 +141,9 @@ func TestAddInterceptReplacementSnapshot(t *testing.T) {
 	replacement := &manager.InterceptInfo{
 		Id: "test-session:api", Spec: &manager.InterceptSpec{Name: "api"}, Generation: "new",
 	}
-	s.setCurrentIntercepts([]*manager.InterceptInfo{replacement})
-	ic := s.currentIntercepts[replacement.Id]
+	s.setCurrentIntercepts(newPodAccessTracker(), []*manager.InterceptInfo{replacement})
 	require.Error(t, <-done)
+	ic := s.currentIntercepts[replacement.Id]
 	require.Len(t, m.aborted, 1)
 	require.Equal(t, "original", (<-m.aborted).Generation)
 	require.Empty(t, ic.ClientMountPoint)
@@ -160,23 +161,16 @@ func TestWaiterGeneration(t *testing.T) {
 		s := newWorkloadSnapshotTestSession(t, map[string]*intercept{})
 		s.Context = client.WithConfig(s.Context, client.GetDefaultConfig())
 		const id = "one:api"
-		aw := &awaitIntercept{id: id, creating: make(chan struct{}), mountPoint: "/mount", mountPort: 7777}
+		aw := &awaitIntercept{id: id, creating: true, mountPoint: "/mount", mountPort: 7777}
 		s.interceptWaiters = map[string]*awaitIntercept{"api": aw}
 		snapshot := func(generation string) {
-			s.setCurrentIntercepts([]*manager.InterceptInfo{{
+			s.setCurrentIntercepts(newPodAccessTracker(), []*manager.InterceptInfo{{
 				Id: id, Spec: &manager.InterceptSpec{Name: "api"}, Generation: generation,
 			}})
 		}
-		go snapshot("original")
-		synctest.Wait()
-		s.currentInterceptsLock.Lock()
-		early := len(s.currentIntercepts)
-		aw.generation = "original"
-		close(aw.creating)
-		aw.creating = nil
-		s.currentInterceptsLock.Unlock()
-		require.Zero(t, early)
-		synctest.Wait()
+		snapshot("original")
+		require.Empty(t, s.currentIntercepts)
+		s.finishCreate("api", aw, &manager.InterceptInfo{Generation: "original"})
 		ic := s.currentIntercepts[id]
 		require.Equal(t, "/mount", ic.ClientMountPoint)
 		snapshot("original")
@@ -191,6 +185,103 @@ func TestWaiterGeneration(t *testing.T) {
 		waiter := s.pendingWaiter(replacement.InterceptInfo)
 		s.currentInterceptsLock.Unlock()
 		require.Nil(t, waiter)
-		s.setCurrentIntercepts(nil)
+		s.setCurrentIntercepts(newPodAccessTracker(), nil)
 	})
+}
+
+type receiptRoot struct{ fakeWaitForAgentIPClient }
+
+func (*receiptRoot) SetInterceptTargets(context.Context, *daemon.SetInterceptTargetsRequest, ...grpc.CallOption) (*emptypb.Empty, error) {
+	return &emptypb.Empty{}, nil
+}
+
+func (*receiptRoot) SetInterceptShortcuts(context.Context, *daemon.SetInterceptShortcutsRequest, ...grpc.CallOption) (*emptypb.Empty, error) {
+	return &emptypb.Empty{}, nil
+}
+
+// A live cluster cannot hold one CreateIntercept receipt while delivering a
+// watch snapshot containing another acknowledged intercept.
+func TestIndependentCreateReceipts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newWorkloadSnapshotTestSession(t, map[string]*intercept{})
+		ctx, cancel := context.WithCancel(s.Context)
+		defer cancel()
+		s.Context = client.WithConfig(ctx, client.GetDefaultConfig())
+		s.rootDaemon = &receiptRoot{fakeWaitForAgentIPClient{rsp: &daemon.WaitForAgentIPResponse{}}}
+		aCh, bCh := make(chan interceptResult, 1), make(chan interceptResult, 1)
+		a := &awaitIntercept{id: "one:a", creating: true, waitCh: aCh}
+		b := &awaitIntercept{id: "one:b", generation: "b1", waitCh: bCh}
+		s.interceptWaiters = map[string]*awaitIntercept{"a": a, "b": b}
+		active := func(name string) *manager.InterceptInfo {
+			return &manager.InterceptInfo{
+				Id: "one:" + name, Generation: name + "1", PodIp: "10.0.0.9",
+				Disposition: manager.InterceptDispositionType_ACTIVE,
+				Spec:        &manager.InterceptSpec{Name: name, Namespace: "ns", Agent: "echo", TargetHost: "127.0.0.1", TargetPort: 8080},
+			}
+		}
+		first := active("a")
+		pat := newPodAccessTracker()
+		go s.handleInterceptSnapshot(pat, []*manager.InterceptInfo{first, active("b")})
+		synctest.Wait()
+		ready := len(bCh)
+		require.Empty(t, aCh)
+		s.finishCreate("a", a, first)
+		synctest.Wait()
+		require.Equal(t, 1, ready, "b must be delivered before a's receipt")
+		br := <-bCh
+		require.NoError(t, br.err)
+		require.Equal(t, "b1", br.intercept.Generation)
+		require.Len(t, aCh, 1)
+		ar := <-aCh
+		require.NoError(t, ar.err)
+		require.Equal(t, "a1", ar.intercept.Generation)
+		s.handleInterceptSnapshot(pat, nil)
+	})
+}
+
+// A live watch cannot deterministically replace or delete an entry before
+// the creating client receives its RPC response.
+func TestDeferredInterceptUsesLatestSnapshot(t *testing.T) {
+	for _, outcome := range []string{"removed", "replaced", "failed"} {
+		t.Run(outcome, func(t *testing.T) {
+			s := newWorkloadSnapshotTestSession(t, map[string]*intercept{})
+			s.Context = client.WithConfig(s.Context, client.GetDefaultConfig())
+			s.rootDaemon = &receiptRoot{fakeWaitForAgentIPClient{rsp: &daemon.WaitForAgentIPResponse{}}}
+			aw := &awaitIntercept{id: "one:api", creating: true, mountPoint: "/mount", ownsMountPoint: true}
+			s.interceptWaiters = map[string]*awaitIntercept{"api": aw}
+			pat := newPodAccessTracker()
+			entry := func(generation string) *manager.InterceptInfo {
+				return &manager.InterceptInfo{
+					Id: aw.id, Spec: &manager.InterceptSpec{Name: "api"}, Generation: generation,
+					Disposition: manager.InterceptDispositionType_WAITING,
+				}
+			}
+			receipt := entry("original")
+			s.handleInterceptSnapshot(pat, []*manager.InterceptInfo{entry("original")})
+			switch outcome {
+			case "removed":
+				s.handleInterceptSnapshot(pat, nil)
+			case "replaced":
+				s.handleInterceptSnapshot(pat, []*manager.InterceptInfo{entry("replacement")})
+			case "failed":
+				receipt = nil
+			}
+			s.finishCreate("api", aw, receipt)
+			require.True(t, aw.ownsMountPoint)
+			if outcome == "removed" {
+				require.Empty(t, s.currentIntercepts)
+				return
+			}
+			got := s.currentIntercepts[aw.id]
+			require.NotNil(t, got)
+			require.Empty(t, got.ClientMountPoint)
+			require.False(t, got.ownsMountPoint.Load())
+			if outcome == "replaced" {
+				require.Equal(t, "replacement", got.Generation)
+			} else {
+				require.Empty(t, s.interceptWaiters)
+			}
+			s.handleInterceptSnapshot(pat, nil)
+		})
+	}
 }

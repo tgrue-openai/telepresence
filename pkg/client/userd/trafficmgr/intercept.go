@@ -106,7 +106,9 @@ type awaitIntercept struct {
 
 	// A watch can arrive before the bounded CreateIntercept RPC returns.
 	// Its receipt identifies the generation that owns the local mount.
-	creating   chan struct{}
+	creating   bool
+	early      *manager.InterceptInfo
+	tracker    *podAccessTracker
 	generation string
 
 	// mountPoint is the mount point assigned to the InterceptInfo's ClientMountPoint when
@@ -202,13 +204,16 @@ func (s *session) watchInterceptsLoop(ctx context.Context) error {
 }
 
 func (s *session) handleInterceptSnapshot(pat *podAccessTracker, intercepts []*manager.InterceptInfo) {
+	s.interceptSnapshotLock.Lock()
+	defer s.interceptSnapshotLock.Unlock()
+
 	intercepts = slices.DeleteFunc(slices.Clone(intercepts), func(ii *manager.InterceptInfo) bool {
 		return ii == nil || ii.Spec == nil
 	})
 	// The root daemon must know the targets before any waiter is told that an intercept is
 	// active and before a removal is reported as done.
 	s.pushInterceptTargets(intercepts)
-	s.setCurrentIntercepts(intercepts)
+	ready := s.setCurrentIntercepts(pat, intercepts)
 	pat.initSnapshot()
 	for id := range s.agentless {
 		if !slices.ContainsFunc(intercepts, func(ii *manager.InterceptInfo) bool { return ii.Id == id }) {
@@ -216,6 +221,14 @@ func (s *session) handleInterceptSnapshot(pat *podAccessTracker, intercepts []*m
 		}
 	}
 
+	s.applyIntercepts(pat, ready)
+	pat.cancelUnwanted(s, nil)
+	s.pushInterceptShortcuts(intercepts)
+}
+
+// applyIntercepts runs under interceptSnapshotLock, including for an update
+// that arrived before its create receipt.
+func (s *session) applyIntercepts(pat *podAccessTracker, intercepts []*manager.InterceptInfo) {
 	for _, ii := range intercepts {
 		if ii.Disposition == manager.InterceptDispositionType_WAITING {
 			continue
@@ -293,8 +306,6 @@ func (s *session) handleInterceptSnapshot(pat *podAccessTracker, intercepts []*m
 		}
 		pat.start(pa)
 	}
-	pat.cancelUnwanted(s, nil)
-	s.pushInterceptShortcuts(intercepts)
 }
 
 // getCurrentIntercepts returns a copy of the current intercept snapshot. This snapshot does
@@ -321,49 +332,86 @@ func (s *session) getCurrentInterceptInfos() []*manager.InterceptInfo {
 // pendingWaiter returns the waiter of a pending AddIntercept that expects ii, or nil. The caller
 // must hold currentInterceptsLock.
 func (s *session) pendingWaiter(ii *manager.InterceptInfo) *awaitIntercept {
-	if aw, ok := s.interceptWaiters[ii.Spec.Name]; ok && aw.id == ii.Id && aw.creating == nil && aw.generation == ii.Generation {
+	if aw, ok := s.interceptWaiters[ii.Spec.Name]; ok && aw.id == ii.Id && !aw.creating && aw.generation == ii.Generation {
 		return aw
 	}
 	return nil
 }
 
-func (s *session) setCurrentIntercepts(iis []*manager.InterceptInfo) {
+// finishCreate pairs a receipt with only its latest watch entry. An unrelated
+// create must never stall the watch, even if this RPC never returns.
+func (s *session) finishCreate(name string, aw *awaitIntercept, receipt *manager.InterceptInfo) {
 	s.currentInterceptsLock.Lock()
-	// Keep snapshots in order without holding the session lock across the RPC.
-	for _, ii := range iis {
-		if aw := s.interceptWaiters[ii.Spec.Name]; aw != nil && aw.id == ii.Id && aw.creating != nil {
-			creating := aw.creating
-			s.currentInterceptsLock.Unlock()
-			<-creating
-			s.currentInterceptsLock.Lock()
-		}
+	if aw.early != nil {
+		// Use the watch's lock order and recheck the entry. A newer
+		// snapshot may have replaced or removed it while we waited.
+		s.currentInterceptsLock.Unlock()
+		s.interceptSnapshotLock.Lock()
+		defer s.interceptSnapshotLock.Unlock()
+		s.currentInterceptsLock.Lock()
 	}
+	if receipt == nil {
+		delete(s.interceptWaiters, name)
+	} else {
+		aw.generation = receipt.Generation
+		aw.creating = false
+	}
+	ii, pat := aw.early, aw.tracker
+	if ii == nil {
+		s.currentInterceptsLock.Unlock()
+		return
+	}
+	aw.early, aw.tracker = nil, nil
+	s.currentIntercepts[ii.Id] = s.newInterceptLocked(ii)
+	s.reconcileAPIServers()
+	s.currentInterceptsLock.Unlock()
+	s.applyIntercepts(pat, []*manager.InterceptInfo{ii})
+}
+
+func (s *session) newInterceptLocked(ii *manager.InterceptInfo) *intercept {
+	ic := &intercept{InterceptInfo: ii, finalRemovalDone: make(chan struct{})}
+	ic.ctx, ic.cancel = context.WithCancel(s)
+	clog.Debugf(s, "Received new intercept %s", ic.Spec.Name)
+	ic.ClientMountPoint = ""
+	ic.localPorts = specLocalPorts(ii.Spec)
+	if aw := s.pendingWaiter(ii); aw != nil {
+		ic.localPorts = aw.localPorts
+		ic.ClientMountPoint = aw.mountPoint
+		ic.localMountPort = aw.mountPort
+		ic.readOnly = aw.readOnly
+		ic.ownsMountPoint.Store(aw.ownsMountPoint)
+		aw.ownsMountPoint = false
+	}
+	return ic
+}
+
+func (s *session) setCurrentIntercepts(pat *podAccessTracker, iis []*manager.InterceptInfo) []*manager.InterceptInfo {
+	s.currentInterceptsLock.Lock()
+	// Watch updates are complete snapshots. Forget absent entries so a late
+	// receipt cannot resurrect a deleted intercept.
+	for _, aw := range s.interceptWaiters {
+		aw.early, aw.tracker = nil, nil
+	}
+	ready := make([]*manager.InterceptInfo, 0, len(iis))
 	intercepts := make(map[string]*intercept, len(iis))
 	sb := strings.Builder{}
 	sb.WriteByte('[')
-	for i, ii := range iis {
+	for _, ii := range iis {
+		if aw := s.interceptWaiters[ii.Spec.Name]; aw != nil && aw.id == ii.Id && aw.creating {
+			aw.early, aw.tracker = ii, pat
+			continue
+		}
+		ready = append(ready, ii)
 		ic, ok := s.currentIntercepts[ii.Id]
 		if ok && ic.Generation == ii.Generation {
 			// retain ClientMountPoint, it's assigned in the client and never taken from the traffic-manager
 			ii.ClientMountPoint = ic.ClientMountPoint
 			ic.InterceptInfo = ii
 		} else {
-			ic = &intercept{InterceptInfo: ii, finalRemovalDone: make(chan struct{})}
-			ic.ctx, ic.cancel = context.WithCancel(s)
-			clog.Debugf(s, "Received new intercept %s", ic.Spec.Name)
-			ic.ClientMountPoint = ""
-			ic.localPorts = specLocalPorts(ii.Spec)
-			if aw := s.pendingWaiter(ii); aw != nil {
-				ic.localPorts = aw.localPorts
-				ic.ClientMountPoint = aw.mountPoint
-				ic.localMountPort = aw.mountPort
-				ic.readOnly = aw.readOnly
-				ic.ownsMountPoint.Store(aw.ownsMountPoint)
-				aw.ownsMountPoint = false
-			}
+			ic = s.newInterceptLocked(ii)
 		}
 		intercepts[ii.Id] = ic
-		if i > 0 {
+		if len(ready) > 1 {
 			sb.WriteByte(',')
 		}
 		sb.WriteString(ii.Spec.Name)
@@ -396,6 +444,7 @@ func (s *session) setCurrentIntercepts(iis []*manager.InterceptInfo) {
 			removeOwnedMountPoint(s, &ic.ownsMountPoint, ic.ClientMountPoint)
 		}(ic)
 	}
+	return ready
 }
 
 type interceptInfo struct {
@@ -890,7 +939,7 @@ func (s *session) AddIntercept(ctx context.Context, ir *rpc.CreateInterceptReque
 	}
 	aw := &awaitIntercept{
 		id:             s.SessionInfo().SessionId + ":" + spec.Name,
-		creating:       make(chan struct{}),
+		creating:       true,
 		mountPoint:     ir.MountPoint,
 		mountPort:      ir.LocalMountPort,
 		localPorts:     slices.Clone(spec.LocalPorts),
@@ -902,9 +951,6 @@ func (s *session) AddIntercept(ctx context.Context, ir *rpc.CreateInterceptReque
 	s.currentInterceptsLock.Unlock()
 	defer func() {
 		s.currentInterceptsLock.Lock()
-		if aw.creating != nil {
-			close(aw.creating)
-		}
 		ownsMountPoint = aw.ownsMountPoint
 		cur, reserved := s.interceptWaiters[spec.Name]
 		if reserved && cur == aw {
@@ -916,15 +962,12 @@ func (s *session) AddIntercept(ctx context.Context, ir *rpc.CreateInterceptReque
 
 	ii, err := mgrClient.CreateIntercept(c, s.newCreateInterceptRequest(spec))
 	if err != nil {
+		s.finishCreate(spec.Name, aw, nil)
 		clog.Debugf(c, "manager responded to CreateIntercept with error %v", err)
 		return nil, err
 	}
 
-	s.currentInterceptsLock.Lock()
-	aw.generation = ii.Generation
-	close(aw.creating)
-	aw.creating = nil
-	s.currentInterceptsLock.Unlock()
+	s.finishCreate(spec.Name, aw, ii)
 	clog.Debugf(c, "created intercept %s", ii.Spec.Name)
 
 	// A subsequent watch update can replace ii. Keep the create receipt.
