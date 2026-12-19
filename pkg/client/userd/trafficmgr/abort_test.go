@@ -56,8 +56,9 @@ func TestAbortGenerationWithoutWatch(t *testing.T) {
 
 type missedWatchManager struct {
 	manager.UnimplementedManagerServer
-	aborted  chan *manager.AbortInterceptRequest
-	creating chan struct{}
+	aborted       chan *manager.AbortInterceptRequest
+	creating      chan struct{}
+	beforeReceipt func()
 }
 
 func (*missedWatchManager) GetQuicTunnelEndpoint(context.Context, *manager.SessionInfo) (*manager.QuicTunnelEndpoint, error) {
@@ -71,6 +72,9 @@ func (*missedWatchManager) PrepareIntercept(context.Context, *manager.CreateInte
 func (m *missedWatchManager) CreateIntercept(_ context.Context, r *manager.CreateInterceptRequest) (*manager.InterceptInfo, error) {
 	if m.creating != nil {
 		close(m.creating)
+	}
+	if m.beforeReceipt != nil {
+		m.beforeReceipt()
 	}
 	return &manager.InterceptInfo{ClientSession: r.Session, Spec: r.InterceptSpec, Id: r.Session.SessionId + ":" + r.InterceptSpec.Name, Generation: "original"}, nil
 }
@@ -282,6 +286,116 @@ func TestDeferredInterceptUsesLatestSnapshot(t *testing.T) {
 				require.Empty(t, s.interceptWaiters)
 			}
 			s.handleInterceptSnapshot(pat, nil)
+		})
+	}
+}
+
+type stalledAccessRoot struct {
+	receiptRoot
+	started chan context.Context
+	release chan struct{}
+}
+
+func (r *stalledAccessRoot) WaitForAgentIP(ctx context.Context, _ *daemon.WaitForAgentIPRequest, _ ...grpc.CallOption) (*daemon.WaitForAgentIPResponse, error) {
+	// Simulate a transport that doesn't return promptly on cancellation.
+	r.started <- ctx
+	<-r.release
+	return nil, status.Error(codes.Canceled, "agent access stopped")
+}
+
+// A cluster cannot deterministically hold agent access after the ACTIVE watch
+// update has overtaken the create receipt. Rollback must not wait for access.
+func TestAddInterceptEarlyActiveRollback(t *testing.T) {
+	for _, mode := range []string{"cancel", "deadline"} {
+		t.Run(mode, func(t *testing.T) {
+			m := &missedWatchManager{aborted: make(chan *manager.AbortInterceptRequest, 2)}
+			s, req := newAbortSession(t, m, 900*time.Millisecond)
+			req.MountPoint = ""
+			root := &stalledAccessRoot{started: make(chan context.Context, 1), release: make(chan struct{})}
+			s.rootDaemon = root
+			pat := newPodAccessTracker()
+			m.beforeReceipt = func() {
+				s.handleInterceptSnapshot(pat, []*manager.InterceptInfo{{
+					Id: "test-session:api", Generation: "original", Disposition: manager.InterceptDispositionType_ACTIVE,
+					PodIp: "10.0.0.9", Spec: &manager.InterceptSpec{Name: "api", Agent: "api", Namespace: "default", TargetHost: "127.0.0.1", TargetPort: 8080},
+				}})
+			}
+			ctx, cancel := context.WithCancel(s)
+			defer cancel()
+			defer func() {
+				close(root.release)
+				s.handleInterceptSnapshot(pat, nil)
+			}()
+			done := make(chan error, 1)
+			go func() {
+				_, err := s.AddIntercept(ctx, req)
+				done <- err
+			}()
+			var access context.Context
+			select {
+			case access = <-root.started:
+			case err := <-done:
+				t.Fatalf("create ended before agent access: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("no agent access request")
+			}
+			if mode == "cancel" {
+				cancel()
+			}
+			select {
+			case err := <-done:
+				require.ErrorContains(t, err, "failed to establish intercept")
+			case <-time.After(2 * time.Second):
+				t.Fatalf("create still blocked on agent access with %d aborts", len(m.aborted))
+			}
+			require.Len(t, m.aborted, 1)
+			abort := <-m.aborted
+			require.Equal(t, "original", abort.Generation)
+			require.Equal(t, "test-session", abort.Session.SessionId)
+			require.Equal(t, "api", abort.Name)
+			require.Error(t, access.Err())
+		})
+	}
+}
+
+// A live watch cannot pause between queuing a deferred activation and
+// acquiring the snapshot lock. Neither a withdrawn waiter nor a superseded
+// snapshot may trigger a late access request.
+func TestCancelledEarlyActivation(t *testing.T) {
+	for _, mode := range []string{"withdrawn", "superseded"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := newWorkloadSnapshotTestSession(t, map[string]*intercept{})
+				s.Context = client.WithConfig(s.Context, client.GetDefaultConfig())
+				root := &stalledAccessRoot{started: make(chan context.Context, 1), release: make(chan struct{})}
+				close(root.release)
+				s.rootDaemon = root
+				pat := newPodAccessTracker()
+				wait := make(chan interceptResult, 1)
+				aw := &awaitIntercept{id: "one:api", creating: true, waitCh: wait}
+				s.interceptWaiters = map[string]*awaitIntercept{"api": aw}
+				ii := &manager.InterceptInfo{
+					Id: aw.id, Generation: "first", Disposition: manager.InterceptDispositionType_ACTIVE,
+					PodIp: "10.0.0.9", Spec: &manager.InterceptSpec{Name: "api", Agent: "api", Namespace: "default"},
+				}
+				s.handleInterceptSnapshot(pat, []*manager.InterceptInfo{ii})
+				s.interceptSnapshotLock.Lock()
+				s.finishCreate("api", aw, ii)
+				if mode == "withdrawn" {
+					s.currentInterceptsLock.Lock()
+					delete(s.interceptWaiters, "api")
+					close(wait)
+					s.currentInterceptsLock.Unlock()
+				} else {
+					// A new snapshot can contain the very same wire pointer.
+					s.setCurrentIntercepts(pat, []*manager.InterceptInfo{ii})
+				}
+				s.interceptSnapshotLock.Unlock()
+				synctest.Wait()
+				require.Empty(t, root.started)
+				require.Empty(t, wait)
+				s.handleInterceptSnapshot(pat, nil)
+			})
 		})
 	}
 }

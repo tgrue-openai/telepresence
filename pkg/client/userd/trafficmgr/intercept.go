@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	core "k8s.io/api/core/v1"
 
 	"github.com/telepresenceio/clog"
@@ -106,6 +107,7 @@ type awaitIntercept struct {
 
 	// A watch can arrive before the bounded CreateIntercept RPC returns.
 	// Its receipt identifies the generation that owns the local mount.
+	accessCtx  context.Context
 	creating   bool
 	early      *manager.InterceptInfo
 	tracker    *podAccessTracker
@@ -221,14 +223,15 @@ func (s *session) handleInterceptSnapshot(pat *podAccessTracker, intercepts []*m
 		}
 	}
 
-	s.applyIntercepts(pat, ready)
+	s.applyIntercepts(pat, ready, nil)
 	pat.cancelUnwanted(s, nil)
 	s.pushInterceptShortcuts(intercepts)
 }
 
 // applyIntercepts runs under interceptSnapshotLock, including for an update
-// that arrived before its create receipt.
-func (s *session) applyIntercepts(pat *podAccessTracker, intercepts []*manager.InterceptInfo) {
+// that arrived before its create receipt. For a deferred activation, expected
+// identifies the waiter that must still own the request.
+func (s *session) applyIntercepts(pat *podAccessTracker, intercepts []*manager.InterceptInfo, expected *awaitIntercept) {
 	for _, ii := range intercepts {
 		if ii.Disposition == manager.InterceptDispositionType_WAITING {
 			continue
@@ -237,6 +240,11 @@ func (s *session) applyIntercepts(pat *podAccessTracker, intercepts []*manager.I
 		s.currentInterceptsLock.Lock()
 		ic := s.currentIntercepts[ii.Id]
 		aw := s.pendingWaiter(ii)
+		// A newer snapshot or cancellation may have won the watch lock.
+		if ic == nil || ic.InterceptInfo != ii || (expected != nil && aw != expected) {
+			s.currentInterceptsLock.Unlock()
+			continue
+		}
 		if aw != nil {
 			delete(s.interceptWaiters, ii.Spec.Name)
 		}
@@ -246,9 +254,7 @@ func (s *session) applyIntercepts(pat *podAccessTracker, intercepts []*manager.I
 		var err error
 		agentGone := false
 		if ii.Disposition == manager.InterceptDispositionType_ACTIVE {
-			err = s.WithRootClient(ic.ctx, func(ctx context.Context, rd daemon.DaemonClient) error {
-				return pa.ensureAccess(ctx, rd)
-			})
+			err = s.ensureInterceptAccess(pa, aw)
 			if _, ok := s.agentless[ii.Id]; ok && err == nil {
 				delete(s.agentless, ii.Id)
 				clog.Infof(s, "intercept %s re-attached to pod %s", ii.Spec.Name, pa.podIP)
@@ -308,6 +314,22 @@ func (s *session) applyIntercepts(pat *podAccessTracker, intercepts []*manager.I
 	}
 }
 
+// Bound initial agent access by the create request. Mounts and
+// subsequent reattachments still use the intercept's lifetime.
+func (s *session) ensureInterceptAccess(pa *podAccess, aw *awaitIntercept) error {
+	ctx := pa.ctx
+	if aw != nil && aw.accessCtx != nil {
+		ctx = aw.accessCtx
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.WithRootClient(ctx, pa.ensureAccess); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
 // getCurrentIntercepts returns a copy of the current intercept snapshot. This snapshot does
 // not include any local-only intercepts.
 func (s *session) getCurrentIntercepts() []*intercept {
@@ -342,30 +364,32 @@ func (s *session) pendingWaiter(ii *manager.InterceptInfo) *awaitIntercept {
 // create must never stall the watch, even if this RPC never returns.
 func (s *session) finishCreate(name string, aw *awaitIntercept, receipt *manager.InterceptInfo) {
 	s.currentInterceptsLock.Lock()
-	if aw.early != nil {
-		// Use the watch's lock order and recheck the entry. A newer
-		// snapshot may have replaced or removed it while we waited.
-		s.currentInterceptsLock.Unlock()
-		s.interceptSnapshotLock.Lock()
-		defer s.interceptSnapshotLock.Unlock()
-		s.currentInterceptsLock.Lock()
-	}
+	defer s.currentInterceptsLock.Unlock()
 	if receipt == nil {
 		delete(s.interceptWaiters, name)
 	} else {
 		aw.generation = receipt.Generation
 		aw.creating = false
 	}
-	ii, pat := aw.early, aw.tracker
-	if ii == nil {
-		s.currentInterceptsLock.Unlock()
+	if aw.early == nil {
 		return
 	}
+	// Own a distinct copy. The watch can reuse a pointer for an unchanged
+	// entry in the next snapshot. Never apply that entry twice.
+	ii, pat := proto.CloneOf(aw.early), aw.tracker
 	aw.early, aw.tracker = nil, nil
 	s.currentIntercepts[ii.Id] = s.newInterceptLocked(ii)
 	s.reconcileAPIServers()
-	s.currentInterceptsLock.Unlock()
-	s.applyIntercepts(pat, []*manager.InterceptInfo{ii})
+	if ii.Disposition != manager.InterceptDispositionType_WAITING {
+		// Neither the watch lock nor agent access may delay cancellation
+		// and rollback in AddIntercept.
+		expected := s.pendingWaiter(ii)
+		go func() {
+			s.interceptSnapshotLock.Lock()
+			defer s.interceptSnapshotLock.Unlock()
+			s.applyIntercepts(pat, []*manager.InterceptInfo{ii}, expected)
+		}()
+	}
 }
 
 func (s *session) newInterceptLocked(ii *manager.InterceptInfo) *intercept {
@@ -939,6 +963,7 @@ func (s *session) AddIntercept(ctx context.Context, ir *rpc.CreateInterceptReque
 	}
 	aw := &awaitIntercept{
 		id:             s.SessionInfo().SessionId + ":" + spec.Name,
+		accessCtx:      c,
 		creating:       true,
 		mountPoint:     ir.MountPoint,
 		mountPort:      ir.LocalMountPort,
@@ -967,20 +992,21 @@ func (s *session) AddIntercept(ctx context.Context, ir *rpc.CreateInterceptReque
 		return nil, err
 	}
 
-	s.finishCreate(spec.Name, aw, ii)
-	clog.Debugf(c, "created intercept %s", ii.Spec.Name)
-
+	// Register rollback as soon as the manager acknowledges creation.
 	// A subsequent watch update can replace ii. Keep the create receipt.
 	created := ii
 	success := false
 	defer func() {
 		if !success {
-			clog.Debugf(c, "intercept %s failed to create, will remove...", ii.Spec.Name)
+			clog.Debugf(c, "intercept %s failed to create, will remove...", created.Spec.Name)
 			if removeErr := s.abortCreation(created); removeErr != nil {
-				clog.Warnf(c, "failed to remove failed intercept %s: %v", ii.Spec.Name, removeErr)
+				clog.Warnf(c, "failed to remove failed intercept %s: %v", created.Spec.Name, removeErr)
 			}
 		}
 	}()
+
+	s.finishCreate(spec.Name, aw, created)
+	clog.Debugf(c, "created intercept %s", created.Spec.Name)
 
 	// Wait for the intercept to transition from WAITING or NO_AGENT to ACTIVE. This
 	// might result in more than one event.
